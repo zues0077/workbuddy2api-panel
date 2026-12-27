@@ -1,0 +1,272 @@
+name: release
+
+# 从本仓库 main 打包两类产物（不构建/不推送 Docker 镜像）：
+#   - 全平台免解压包 wb2api-panel-<ver>-<os>-<arch>.zip（windows 包额外含
+#     设备令牌供给脚本与一键启动入口）
+#   - 飞牛 fnOS 应用包 wb2apiplus-<ver>-x86.fpk / -arm.fpk
+# 版本默认取上海时间四段号（飞牛 manifest 只收纯数字分段）。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 版本号（如 2026.12.27.1000；留空按上海时间生成）
+        required: false
+        type: string
+      publish:
+        description: 是否创建 GitHub Release（false = 只上传 Actions artifact）
+        required: false
+        default: "true"
+        type: string
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: wb2apiplus
+  FNPACK_VERSION: 1.2.3
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: test
+        run: go test ./...
+      - name: official-head parity
+        run: WB2A_PARITY=1 go test ./internal/upstream -run TestOfficialParity -v
+
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - id: v
+        run: |
+          set -euo pipefail
+          VERSION="${{ inputs.version }}"
+          [[ -n "$VERSION" ]] || VERSION=$(TZ=Asia/Shanghai date +%Y.%-m.%-d.%-H%M)
+          [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::版本号须为纯数字分段"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+  binaries:
+    needs: [gate, version]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: build
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          # 很小的 zip 打包器：仓库里 python3 恒在 CI 上可用，比在 shell 函数里嵌 heredoc 稳。
+          cat > pack.py <<'PY'
+          import os, sys, zipfile
+          name, d = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(name, 'w', zipfile.ZIP_DEFLATED) as z:
+              for f in sorted(os.listdir(d)):
+                  z.write(os.path.join(d, f), f)
+          print(name, os.path.getsize(name))
+          PY
+
+          pack() {
+            os="$1"; arch="$2"; bin="$3"
+            dir="dist/$os-$arch"
+            mkdir -p "$dir"
+            cp "$bin" "$dir/"
+            cp config.example.json README.md "$dir/"
+            if [ "$os" = windows ]; then
+              CGO_ENABLED=0 GOOS=windows GOARCH="$arch" \
+                go build -trimpath -ldflags="-s -w -X main.appVersion=${VERSION}" \
+                -o "$dir/wb2api-console.exe" ./cmd/server
+              cp packaging/windows/* "$dir/"
+              cp scripts/device-token/generate.cjs "$dir/generate-device-token.cjs"
+              cp scripts/device-token/README.md "$dir/device-token-README.md"
+              python3 - "$dir/config.example.json" <<'PY'
+          import json, sys
+          p = sys.argv[1]
+          d = json.load(open(p, encoding='utf-8'))
+          d['pool']['max_in_flight'] = 2
+          d['upstream']['device_token_intl'] = False
+          json.dump(d, open(p, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+          PY
+            fi
+            python3 pack.py "dist/wb2api-panel-${VERSION}-$os-$arch.zip" "$dir"
+          }
+
+          for os in windows linux darwin; do
+            bin=wb2api
+            [ "$os" = windows ] && bin=wb2api.exe
+            for arch in amd64 arm64; do
+              ldflags="-s -w -X main.appVersion=${VERSION}"
+              if [ "$os" = windows ]; then ldflags="$ldflags -H=windowsgui"; fi
+              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+                go build -trimpath -ldflags="$ldflags" -o "$bin" ./cmd/server
+              pack "$os" "$arch" "$bin"
+            done
+          done
+          ls -la dist/*.zip
+          sha256sum dist/*.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries
+          path: dist/*.zip
+          if-no-files-found: error
+
+  fnos:
+    needs: [gate, version]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: x86
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            platform: arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: build linux binary
+        run: |
+          set -euo pipefail
+          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.arch }} \
+            go build -trimpath -ldflags="-s -w -X main.appVersion=${VERSION}" \
+            -o wb2api ./cmd/server
+          sha256sum wb2api
+
+      - name: stage fpk source tree
+        run: |
+          set -euo pipefail
+          rm -rf "$APP_NAME"
+          cp -r "fpk/$APP_NAME" "$APP_NAME"
+          mkdir -p "$APP_NAME/app/bin"
+          cp wb2api "$APP_NAME/app/bin/wb2api"
+          chmod 755 "$APP_NAME/app/bin/wb2api"
+          cp config.example.json "$APP_NAME/app/config.example.json"
+          chmod 755 "$APP_NAME"/cmd/*
+          find "$APP_NAME" -type f | sort
+
+      - name: fetch fnpack
+        run: |
+          set -euo pipefail
+          SRC="https://static2.fnnas.com/fnpack/fnpack-${FNPACK_VERSION}-linux-${{ matrix.arch }}"
+          FB="https://raw.githubusercontent.com/shuangji66/buildbot/main/fnpack/fnpack-${FNPACK_VERSION}-linux-${{ matrix.arch }}"
+          curl -fL --retry 3 "$SRC" -o fnpack || curl -fL --retry 3 "$FB" -o fnpack
+          chmod +x fnpack
+
+      - name: fill manifest placeholders
+        run: |
+          set -euo pipefail
+          python3 - "$APP_NAME/manifest" "$VERSION" "${{ matrix.platform }}" <<'PY'
+          import json, sys
+          path, version, platform = sys.argv[1:4]
+          changelog = f"同步 misakano7545 主线至 {version}：含 X-Device-Token 全链路、并发 401 合并窗与内置设备令牌供给器"
+          text = open(path, encoding='utf-8').read()
+          text = text.replace("${VERSION}", version)
+          text = text.replace("${PLATFORM}", platform)
+          text = text.replace("${CHANGELOG}", json.dumps(changelog, ensure_ascii=False))
+          for left in ("${VERSION}", "${PLATFORM}", "${CHANGELOG}"):
+              assert left not in text, f"占位符 {left} 未被替换"
+          open(path, 'w', encoding='utf-8').write(text)
+          PY
+          cat "$APP_NAME/manifest"
+
+      - name: build fpk
+        run: |
+          set -euo pipefail
+          ./fnpack build "$APP_NAME"
+          FPK=$(ls *.fpk | head -1)
+          [[ -z "$FPK" ]] && { echo "::error::fnpack 没有产出 .fpk"; exit 1; }
+          FINAL="${APP_NAME}-${VERSION}-${{ matrix.platform }}.fpk"
+          mv "$FPK" "$FINAL"
+          echo "FPK_FILE=$FINAL" >> "$GITHUB_ENV"
+          ls -la "$FINAL"
+          sha256sum "$FINAL"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fpk-${{ matrix.platform }}
+          path: ${{ env.FPK_FILE }}
+          if-no-files-found: error
+
+  # 出包后先在 runner 里把包内那份 cmd/main 跑一遍 start → status → /healthz → stop，
+  # 拦掉「装完起不来 / 关不掉」这类只能在 NAS 上才暴露的问题。
+  smoke:
+    needs: [gate, version, fnos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: fpk-x86
+      - name: drive packaged cmd/main lifecycle
+        run: |
+          set -euo pipefail
+          FPK=$(ls wb2apiplus-*-x86.fpk | head -1)
+          mkdir -p outer app
+          tar -xzf "$FPK" -C outer
+          TGZ=$(find outer -maxdepth 1 -name 'app.tgz' | head -1)
+          [[ -z "$TGZ" ]] && { echo "::error::包里没有 app.tgz"; exit 1; }
+          tar -xzf "$TGZ" -C app
+          BIN="$PWD/app/bin/wb2api"
+          test -f "$BIN" && chmod +x "$BIN"
+          export TRIM_APPDEST="$PWD/app" TRIM_PKGVAR="$(mktemp -d)"
+          port=7865 pwd=smoke-pass bash outer/cmd/main start
+          for _ in $(seq 1 25); do sleep 1; curl -fsS http://127.0.0.1:7865/healthz >/dev/null 2>&1 && break; done
+          port=7865 pwd=smoke-pass bash outer/cmd/main status
+          curl -fsS http://127.0.0.1:7865/healthz
+          port=7865 pwd=smoke-pass bash outer/cmd/main stop
+          sleep 2
+          if curl -fsS http://127.0.0.1:7865/healthz >/dev/null 2>&1; then
+            echo "::error::stop 之后 7865 仍在服务"; exit 1
+          fi
+          echo "smoke ok"
+
+  publish:
+    needs: [version, binaries, fnos, smoke]
+    if: inputs.publish != 'false'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: create release
+        run: |
+          set -euo pipefail
+          ls -la artifacts
+          NOTES="从 zues0077/workbuddy2api-panel（主线同步 misakano7545@4ea2c16）打包：${VERSION}
+
+          - PC 端（Windows）：wb2api-panel-${VERSION}-windows-amd64.zip / -windows-arm64.zip，解压后双击 \`启动面板.bat\`
+          - 全平台二进制：wb2api-panel-${VERSION}-{linux,darwin}-{amd64,arm64}.zip
+          - 飞牛端：wb2apiplus-${VERSION}-x86.fpk / -arm.fpk（面板 /panel，默认 7863）
+
+          已含 X-Device-Token 全链路、并发 401 合并窗与内置 SDK 供给器修复。不构建 Docker 镜像。"
+          gh release create "$TAG" artifacts/* --title "PC + 飞牛版 ${VERSION}" --notes "$NOTES" || \
+            gh release upload "$TAG" artifacts/* --clobber

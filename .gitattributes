@@ -10,3 +10,9 @@
 # 本文件自身也钉成 LF：否则 core.autocrlf=true 的机器下次检出会把它写成 CRLF，
 # 提交时反复刷出 "LF will be replaced by CRLF" 警告（规则本身不受影响，只是噪音）。
 .gitattributes text eol=lf
+
+# Windows 启动脚本与 PowerShell 脚本必须 CRLF：cmd.exe 解析 LF-only 的 .bat 在多行
+# 块（括号内嵌 if/else、for /f）上会截断命令，报「此时不应有 )」这类错。
+*.bat  text eol=crlf
+*.ps1  text eol=crlf
+*.cmd  text eol=crlf
