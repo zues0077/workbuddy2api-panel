@@ -4,6 +4,19 @@ export WB2A_API_KEY=$pwd
 export WB2A_AUTH_DIR=${TRIM_PKGVAR}/auths
 export WB2A_STATE_FILE=${TRIM_PKGVAR}/state.json
 
+# Linux 下内置设备令牌供给器要调起 Windows 版 node.exe（wine64）：fnOS 应用中心拉起的
+# 进程环境里没有 PATH / HOME，exec.LookPath("wine64") 会直接失败（报「找不到 wine64 /
+# wine」）。补齐 PATH 与 HOME；WINEPREFIX 若已存在就近取用（Node 22 需 win10 前缀）。
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export HOME="${TRIM_PKGHOME:-/tmp}"
+export WINEDEBUG="${WINEDEBUG:--all}"
+if [ -z "${WINEPREFIX:-}" ]; then
+    for _wp in "${TRIM_PKGVAR%/}/wineprefix" /opt/turing-linux/wineprefix; do
+        if [ -d "$_wp" ]; then export WINEPREFIX="$_wp"; break; fi
+    done
+    unset _wp
+fi
+
 LOG_FILE="${TRIM_PKGVAR}/info.log"
 PID_FILE="${TRIM_PKGVAR}/app.pid"
 BIN="${TRIM_APPDEST}/bin/wb2api"

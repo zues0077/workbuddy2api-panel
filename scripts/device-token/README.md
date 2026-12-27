@@ -77,7 +77,18 @@ node scripts/device-token/generate.cjs --sdk <sdk> --out <file> \
 3. 推荐直接用内置供给器（`device_token_sdk_dir` + `device_token_node` 指向
    `/opt/turing-linux/node.exe`），无需 systemd timer。若坚持用脚本，记得
    **stdout/stderr 重定向到临时文件**再读（wineserver 可能继承管道句柄导致调用方永久卡住）。
-4. 外部脚本 + systemd timer 示例（每 3 分钟）：
+4. **踩坑（实测 Debian 12 / fnOS，Node 22.11）**：
+   - Debian 的 `wine64` 包把真身装在 `/usr/lib/wine/wine64`，不在 PATH；供给器用
+     `exec.LookPath("wine64")` 找它，要在 `/usr/local/bin/wine64` 放一个 `exec /usr/lib/wine/wine64 "$@"`
+     的 shim（或把 `/usr/lib/wine` 加进 PATH）。
+   - wine 默认 Windows 版本是 Win7，Node 22 会直接拒跑（「只支持 Windows 8.1 以上」）：
+     先 `WINEPREFIX=<prefix> wine64 reg add 'HKCU\Software\Wine' /v Version /d win10`（或
+     `winecfg` 里改），并给 node.exe 调用带 `NODE_SKIP_PLATFORM_CHECK=1`。
+   - fnOS 应用中心拉起进程的环境里没有 `PATH` / `HOME`，内置供给器会报「找不到 wine64 / wine」；
+     `fpk/wb2apiplus/cmd/main` 已补 `export PATH/HOME/WINEDEBUG/WINEPREFIX`，其它部署方式自查。
+   - wine 的临时目录（`/tmp/wine-*`）若被 root 跑过一次会属 root，之后 `wb2api` 用户运行报
+     `chdir ... Permission denied`，清掉或用 `WINEPREFIX` 指定可写位置。
+5. 外部脚本 + systemd timer 示例（每 3 分钟）：
    ```ini
    # /etc/systemd/system/wb-device-token.service
    [Service]

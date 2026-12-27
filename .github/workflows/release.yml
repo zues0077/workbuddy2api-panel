@@ -166,6 +166,14 @@ jobs:
           cp wb2api "$APP_NAME/app/bin/wb2api"
           chmod 755 "$APP_NAME/app/bin/wb2api"
           cp config.example.json "$APP_NAME/app/config.example.json"
+          python3 - "$APP_NAME/app/config.example.json" <<'PY'
+          import json, sys
+          p = sys.argv[1]
+          cfg = json.load(open(p, encoding='utf-8'))
+          cfg['pool']['max_in_flight'] = 2
+          cfg['upstream']['device_token_intl'] = False
+          json.dump(cfg, open(p, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+          PY
           chmod 755 "$APP_NAME"/cmd/*
           find "$APP_NAME" -type f | sort
 
